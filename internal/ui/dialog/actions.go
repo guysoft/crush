@@ -239,6 +239,8 @@ type (
 	ActionTerminalComplete struct {
 		Result TerminalResult
 	}
+	// ActionUndo is a message to undo the last user message and all subsequent messages.
+	ActionUndo struct{}
 )
 
 // CompactInstructionsArg is the argument the compact dialog collects the

@@ -503,7 +503,10 @@ func (c *Commands) defaultCommands() []*CommandItem {
 			ActionRestoreSummarize{
 				SessionID: c.sessionID,
 			},
-		).WithAliases("uncompact", "undo"))
+		).WithAliases("uncompact"))
+	}
+	if c.hasSession {
+		commands = append(commands, NewCommandItem(c.com.Styles, "undo", "Undo Last Message", "/undo", ActionUndo{}))
 	}
 
 	// Add reasoning toggle for models that support it

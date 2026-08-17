@@ -286,6 +286,18 @@ type (
 	// gitBranchPollMsg is sent by the git branch poll timer. gen is the
 	// poll generation the timer was armed for.
 	gitBranchPollMsg struct{ gen uint64 }
+
+	// reloadSessionMessagesMsg is sent to reload messages for the current
+	// session. undoUserText, when non-empty, is the text of the user message
+	// removed by the /undo action that triggered this reload — the Update
+	// handler drops it back into the textarea so the user can edit and
+	// re-send (or clear and start fresh). Empty when the reload was not
+	// undo-driven, when the undone turn had no text (e.g. attachments only),
+	// or when the caller has no such text to hand back.
+	reloadSessionMessagesMsg struct {
+		messages     []message.Message
+		undoUserText string
+	}
 )
 
 // UI represents the main user interface model.
@@ -1348,6 +1360,23 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case modeSwitchedMsg:
 		m.modeSwitching = false
 		cmds = append(cmds, m.applyModeSwitch(msg)...)
+
+	case reloadSessionMessagesMsg:
+		if cmd := m.setSessionMessages(msg.messages); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		// Edit-and-resend flow: drop the undone user text back into the
+		// input so the user can tweak and re-send (or clear and start
+		// over). Only when the textarea is empty — a user mid-typing
+		// something new should not have their draft clobbered by /undo.
+		if msg.undoUserText != "" && strings.TrimSpace(m.textarea.Value()) == "" {
+			prevHeight := m.textarea.Height()
+			m.textarea.SetValue(msg.undoUserText)
+			m.textarea.MoveToEnd()
+			m.syncBangModeFromTextarea()
+			cmds = append(cmds, m.textarea.Focus())
+			cmds = append(cmds, m.updateTextareaWithPrevHeight(nil, prevHeight))
+		}
 
 	case sendMessageMsg:
 		cmds = append(cmds, m.sendMessage(msg.Content, msg.Attachments...))
@@ -2445,6 +2474,61 @@ func (m *UI) handleConnectionEvent(msg workspace.ConnectionEvent) []tea.Cmd {
 	return cmds
 }
 
+// reloadSessionMessages reloads the messages for the current session.
+func (m *UI) reloadSessionMessages() tea.Cmd {
+	return func() tea.Msg {
+		if !m.hasSession() {
+			return nil
+		}
+		msgs, err := m.com.Workspace.ListMessages(context.Background(), m.session.ID)
+		if err != nil {
+			return util.ReportError(err)()
+		}
+		return reloadSessionMessagesMsg{messages: msgs}
+	}
+}
+
+// handleUndoCommand deletes the last user message and all messages after it.
+func (m *UI) handleUndoCommand() tea.Cmd {
+	return func() tea.Msg {
+		if !m.hasSession() {
+			return util.ReportWarn("No active session to undo")()
+		}
+
+		ctx := context.Background()
+
+		// Get user messages ordered by created_at DESC.
+		userMessages, err := m.com.Workspace.ListUserMessages(ctx, m.session.ID)
+		if err != nil {
+			return util.ReportError(fmt.Errorf("failed to list messages: %w", err))()
+		}
+
+		if len(userMessages) == 0 {
+			return util.ReportWarn("No messages to undo")()
+		}
+
+		// Last user message = first in DESC order.
+		lastUserMessage := userMessages[0]
+
+		// Recover the undone user prompt so the Update handler can drop
+		// it back into the textarea for edit-and-resend. Read it BEFORE
+		// the DELETE so we don't lose it to a race with the reload.
+		undoUserText := lastUserMessage.Content().Text
+
+		// Delete the last user message and everything after it.
+		if err := m.com.Workspace.DeleteMessagesAfter(ctx, m.session.ID, lastUserMessage.ID); err != nil {
+			return util.ReportError(fmt.Errorf("failed to undo: %w", err))()
+		}
+
+		// Reload session messages to reflect the changes in UI.
+		msgs, err := m.com.Workspace.ListMessages(ctx, m.session.ID)
+		if err != nil {
+			return util.ReportError(fmt.Errorf("failed to reload messages: %w", err))()
+		}
+		return reloadSessionMessagesMsg{messages: msgs, undoUserText: undoUserText}
+	}
+}
+
 // loadNestedToolCalls recursively attaches nested tool calls to
 // agent/agentic_fetch tools, building them from the nested transcripts the
 // session load read off the event loop (see loadNestedTranscripts). A tool
@@ -3072,6 +3156,13 @@ func (m *UI) handleDialogAction(action dialog.Action) tea.Cmd {
 			},
 			m.loadSession(msg.SessionID),
 		))
+		m.dialog.CloseDialog(dialog.CommandsID)
+	case dialog.ActionUndo:
+		if m.isAgentBusy() {
+			cmds = append(cmds, util.ReportWarn("Agent is busy, please wait before undoing..."))
+			break
+		}
+		cmds = append(cmds, m.handleUndoCommand())
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionToggleHelp:
 		m.status.ToggleHelp()
