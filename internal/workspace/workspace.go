@@ -161,6 +161,10 @@ type Workspace interface {
 	// message in the session created at or after it. Powers /undo. Remote-mode
 	// implementations may return an error until the HTTP route is wired.
 	DeleteMessagesAfter(ctx context.Context, sessionID, messageID string) error
+	// CreateMessage inserts a new message into the given session. Powers /redo
+	// (re-inserts messages a previous /undo removed). Remote-mode
+	// implementations may return an error until the HTTP route is wired.
+	CreateMessage(ctx context.Context, sessionID string, params message.CreateMessageParams) (message.Message, error)
 
 	// RoutesChannelEvents reports whether the workspace's backing
 	// process routes MCP channel events into sessions itself. When

@@ -507,6 +507,7 @@ func (c *Commands) defaultCommands() []*CommandItem {
 	}
 	if c.hasSession {
 		commands = append(commands, NewCommandItem(c.com.Styles, "undo", "Undo Last Message", "/undo", ActionUndo{}))
+		commands = append(commands, NewCommandItem(c.com.Styles, "redo", "Redo Last Undo", "/redo", ActionRedo{}))
 	}
 
 	// Add reasoning toggle for models that support it
