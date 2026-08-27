@@ -1532,7 +1532,7 @@ func (c *coordinator) buildAnthropicProvider(baseURL, apiKey string, headers map
 		// derives billing from the X-Initiator header, which the Copilot
 		// client sets.
 		bearer = "Bearer " + apiKey
-		httpClient = copilot.NewClient(isSubAgent, c.cfg.Config().Options.Debug)
+		httpClient = copilot.NewClient(isSubAgent, c.cfg.Config().Options.Debug, c.copilotGithubToken)
 	case token != nil:
 		// A subscription login: the OAuth access token is the credential,
 		// carried as a bearer header, with no API key at all. Sending
@@ -1692,7 +1692,7 @@ func (c *coordinator) buildOpenaiCompatProvider(baseURL, apiKey string, headers 
 			openaicompat.WithUseResponsesAPI(),
 			openaicompat.WithResponsesAPIFunc(responsesFunc),
 		)
-		httpClient = copilot.NewClient(isSubAgent, c.cfg.Config().Options.Debug)
+		httpClient = copilot.NewClient(isSubAgent, c.cfg.Config().Options.Debug, c.copilotGithubToken)
 
 	case string(catwalk.InferenceProviderOpenCodeGo), string(catwalk.InferenceProviderOpenCodeZen):
 		opts = append(
@@ -2179,6 +2179,12 @@ func (c *coordinator) refreshTokenIfExpired(ctx context.Context, providerCfg con
 	if providerCfg.OAuthToken == nil {
 		return nil
 	}
+	// Copilot requests authenticate with the long-lived GitHub OAuth token
+	// (see copilotGithubToken), so the IDE-token expiry tracked here is
+	// irrelevant and refreshing it would only spin a refresh loop.
+	if providerCfg.ID == string(catwalk.InferenceProviderCopilot) {
+		return nil
+	}
 
 	// Disk is the authority on which credential is current, since a peer
 	// may have rotated ours away while this session sat idle. Reconcile
@@ -2315,6 +2321,23 @@ func (c *coordinator) stopBackgroundRefreshes(timeout time.Duration) {
 	}
 }
 
+// copilotGithubToken returns the ghu_... GitHub OAuth token stored on
+// the Copilot provider config, or "" when Copilot is not configured
+// (allowing the transport to fall through to whatever Authorization
+// header the SDK set). Called once per outbound request via the
+// copilot.TokenAccessor closure; must not cache.
+func (c *coordinator) copilotGithubToken() string {
+	providers := c.cfg.Config().Providers
+	if providers == nil {
+		return ""
+	}
+	pc, ok := providers.Get(string(catwalk.InferenceProviderCopilot))
+	if !ok || pc.OAuthToken == nil {
+		return ""
+	}
+	return pc.OAuthToken.RefreshToken
+}
+
 // retryAfterUnauthorized attempts to refresh credentials after an auth error
 // and returns nil if the request should be retried. For OAuth providers whose
 // refresh token is revoked, and for Bedrock providers whose AWS SSO session
@@ -2324,6 +2347,21 @@ func (c *coordinator) stopBackgroundRefreshes(timeout time.Duration) {
 // rejected is the OAuth token the refused request was sent with, if known.
 func (c *coordinator) retryAfterUnauthorized(ctx context.Context, providerCfg config.ProviderConfig, rejected *oauth.Token) error {
 	switch {
+	case providerCfg.ID == string(catwalk.InferenceProviderCopilot):
+		// Copilot uses the ghu_... GitHub OAuth token verbatim (see
+		// copilotGithubToken), no exchange, no expiry on the request
+		// path. A 401 here therefore means the user's token was
+		// revoked or the account no longer has Copilot access —
+		// there is nothing to refresh, only re-auth can fix it.
+		slog.Info("Copilot 401. Waiting for re-authentication", "provider", providerCfg.ID)
+		if c.notify != nil {
+			c.notify.Publish(pubsub.CreatedEvent, notify.Notification{
+				Type:       notify.TypeReAuthenticate,
+				ProviderID: providerCfg.ID,
+			})
+			return c.waitForInteractiveReauth(ctx, providerCfg.ID)
+		}
+		return errNoInteractiveAuth
 	case providerCfg.OAuthToken != nil:
 		slog.Debug("Received 401. Refreshing token and retrying", "provider", providerCfg.ID)
 		if err := c.refreshRejectedOAuth2Token(ctx, providerCfg, rejected); err != nil {
