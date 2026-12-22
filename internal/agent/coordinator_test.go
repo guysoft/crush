@@ -22,6 +22,19 @@ type mockSessionAgent struct {
 	model     Model
 	runFunc   func(ctx context.Context, call SessionAgentCall) (*fantasy.AgentResult, error)
 	cancelled []string
+
+	// setModelsCalls records every SetModels invocation so tests can
+	// assert propagation across the agent map (see
+	// TestUpdateModelsPropagatesToAllPrimaryAgents).
+	setModelsCalls    []setModelsCall
+	setToolsCallCount int
+}
+
+// setModelsCall captures the arguments to a SessionAgent.SetModels call
+// so mockSessionAgent-based tests can assert what the coordinator pushed.
+type setModelsCall struct {
+	large Model
+	small Model
 }
 
 func (m *mockSessionAgent) Run(ctx context.Context, call SessionAgentCall) (*fantasy.AgentResult, error) {
@@ -32,9 +45,12 @@ func (m *mockSessionAgent) BeginAccepted(sessionID string) *AcceptedRun {
 	return &AcceptedRun{sessionID: sessionID}
 }
 
-func (m *mockSessionAgent) Model() Model                        { return m.model }
-func (m *mockSessionAgent) SetModels(large, small Model)        {}
-func (m *mockSessionAgent) SetTools(tools []fantasy.AgentTool)  {}
+func (m *mockSessionAgent) Model() Model { return m.model }
+func (m *mockSessionAgent) SetModels(large, small Model) {
+	m.setModelsCalls = append(m.setModelsCalls, setModelsCall{large: large, small: small})
+	m.model = large
+}
+func (m *mockSessionAgent) SetTools(tools []fantasy.AgentTool)  { m.setToolsCallCount++ }
 func (m *mockSessionAgent) SetSystemPrompt(systemPrompt string) {}
 func (m *mockSessionAgent) Cancel(sessionID string) {
 	m.cancelled = append(m.cancelled, sessionID)

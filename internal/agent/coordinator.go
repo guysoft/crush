@@ -306,6 +306,13 @@ func (c *coordinator) run(ctx context.Context, accept *AcceptedRun, sessionID st
 	}
 
 	model := acting.Model()
+	slog.Info(
+		"Run dispatching to primary agent",
+		"session_id", sessionID,
+		"acting_agent_id", actingCfg.ID,
+		"provider", model.ModelCfg.Provider,
+		"model", model.ModelCfg.Model,
+	)
 	maxTokens := model.CatwalkCfg.DefaultMaxTokens
 	if model.ModelCfg.MaxTokens != 0 {
 		maxTokens = model.ModelCfg.MaxTokens
@@ -1292,24 +1299,52 @@ func (c *coordinator) Model() Model {
 	return c.currentAgent.Model()
 }
 
+// UpdateModels rebuilds the current large/small models from config and
+// propagates them to every primary agent, along with each agent's tool
+// list rebuilt against its own config (which may differ per agent —
+// e.g. plan-read-only has a narrower tool set than coder). Previously
+// this only refreshed c.currentAgent, which is bound to the Coder agent
+// for the coordinator's lifetime — so switching to Plan and picking a
+// new model left Plan pinned to its startup model while Coder silently
+// received the update.
 func (c *coordinator) UpdateModels(ctx context.Context) error {
-	// build the models again so we make sure we get the latest config
 	large, small, err := c.buildAgentModels(ctx, false)
 	if err != nil {
 		return err
 	}
-	c.currentAgent.SetModels(large, small)
 
-	agentCfg, ok := c.cfg.Config().Agents[config.AgentCoder]
-	if !ok {
+	cfgAgents := c.cfg.Config().Agents
+	if _, ok := cfgAgents[config.AgentCoder]; !ok {
 		return errCoderAgentNotConfigured
 	}
 
-	tools, err := c.buildTools(ctx, agentCfg, false)
-	if err != nil {
-		return err
+	for id, agent := range c.agents {
+		agent.SetModels(large, small)
+
+		agentCfg, ok := cfgAgents[id]
+		if !ok {
+			slog.Warn(
+				"Skipping tool refresh for primary agent with no config entry",
+				"agent_id", id,
+			)
+			continue
+		}
+		tools, err := c.buildTools(ctx, agentCfg, false)
+		if err != nil {
+			return err
+		}
+		agent.SetTools(tools)
+
+		slog.Info(
+			"Refreshed primary agent models and tools",
+			"agent_id", id,
+			"large_provider", large.ModelCfg.Provider,
+			"large_model", large.ModelCfg.Model,
+			"small_provider", small.ModelCfg.Provider,
+			"small_model", small.ModelCfg.Model,
+			"tool_count", len(tools),
+		)
 	}
-	c.currentAgent.SetTools(tools)
 	return nil
 }
 
@@ -1824,5 +1859,3 @@ func (c *coordinator) SetCurrentPrimary(ctx context.Context, sessionID, agentID 
 	}
 	return c.IsSessionBusy(sessionID), nil
 }
-
-
